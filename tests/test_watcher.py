@@ -13,9 +13,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from archy import index
 from archy import watcher as watcher_mod
 from archy.graph import build_graph, graph_to_dict
 from archy.watcher import IndexManager
@@ -67,6 +69,7 @@ def test_second_build_reads_the_cache(project: Path, tmp_path: Path):
         m.build_graph()
         stats = m.sync_now()
 
+        assert stats is not None
         assert stats.reparsed == 0, "a warm build must not re-parse an unchanged file"
         assert stats.unchanged > 0, "and it must actually read rows back"
         assert graph_to_dict(m.build_graph()) == graph_to_dict(build_graph(project))
@@ -88,9 +91,32 @@ def test_sync_now_returns_stats_and_count(project: Path, tmp_path: Path):
     m = _manager(project, tmp_path)
     try:
         stats = m.sync_now()
+        assert stats is not None
         assert stats.reparsed == 3  # __init__, a, b
         assert m.cached_file_count() == 3
-        assert m.sync_now().reparsed == 0  # warm
+        warm = m.sync_now()
+        assert warm is not None
+        assert warm.reparsed == 0
+    finally:
+        m.stop()
+
+
+def test_sync_now_skips_an_oversized_tree(project: Path, monkeypatch: pytest.MonkeyPatch):
+    m = IndexManager(project, max_modules=3)
+    try:
+        parse = Mock(wraps=index.parse_file_bytes)
+        monkeypatch.setattr(index, "parse_file_bytes", parse)
+        assert m.sync_now() is not None
+        assert (parse.call_count, m.cached_file_count()) == (3, 3)
+        synced = m.last_synced_at
+        assert synced is not None
+        parse.reset_mock()
+
+        _write(project / "pkg", "c.py", "x = 1\n")
+        assert m.sync_now() is None
+        parse.assert_not_called()
+        assert m.cached_file_count() == 3
+        assert m.last_synced_at == synced
     finally:
         m.stop()
 

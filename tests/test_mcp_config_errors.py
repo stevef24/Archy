@@ -15,14 +15,18 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from archy import index
 from archy.graph import ScanTooLargeError
 from archy.layers import LayerConfigError, load_config
 from archy.mcp import create_server
 from archy.mcp_compat import ToolError
-from archy.mcp_runs import _load_graph, run_check
+from archy.mcp_runs import _MANAGERS, _load_graph, run_check
+from archy.watcher import IndexManager
+from tests.mcp_helpers import _cold_fallback_callers
 
 # Tools that load the config or scan the tree. `archy_diff` is deliberately absent:
 # it does not scan before it looks for a baseline.
@@ -77,25 +81,45 @@ def test_an_oversized_scan_reaches_the_agent_with_the_fix(too_big: Path, tool: s
     assert "max_modules" in message and "exclude:" in message
 
 
-def test_a_project_that_grows_past_the_limit_raises_on_the_warm_path(tmp_path: Path):
-    """#1252: the guard ran only when the manager was created, so the server answered.
+@pytest.mark.parametrize("caller", ["load_graph", "duplicates", "watcher"])
+def test_a_project_that_grows_past_the_limit_skips_sync(
+    pkg: Path, monkeypatch: pytest.MonkeyPatch, caller: str
+):
+    """Refuse before parsing or writing rows, even if the debounce fires first (#1252, #1990)."""
+    root = pkg.parent
+    config = root / "archy.yaml"
+    config.write_text("max_modules: 3\n" if caller == "watcher" else "max_modules: 5\n")
+    (pkg / "a.py").write_text("x = 1\n")
+    # Drive the real debounce callback synchronously, without a racing observer.
+    monkeypatch.setattr(IndexManager, "start_watching", lambda self: False)
+    parse = Mock(wraps=index.parse_file_bytes)
+    monkeypatch.setattr(index, "parse_file_bytes", parse)
+    _load_graph(root, internal_only=True)
+    (manager,) = _MANAGERS.values()
+    assert (parse.call_count, manager.cached_file_count()) == (2, 2)
+    parse.reset_mock()
+    synced = manager.last_synced_at
 
-    The first call warms the per-root manager; six more modules then take the tree
-    over its own `max_modules`. The warm call has to refuse like the cold one does,
-    or two tools in one session disagree. This goes red if the check moves back
-    inside the creation branch.
-    """
-    pkg = tmp_path / "pkg"
-    pkg.mkdir()
-    (pkg / "__init__.py").write_text("")
-    for name in "abcd":
-        (pkg / f"{name}.py").write_text("X = 1\n")
-    (tmp_path / "archy.yaml").write_text("max_modules: 5\n")
-    _load_graph(tmp_path, internal_only=True)  # five modules, under the limit: warms the manager
-    for i in range(6):
-        (pkg / f"extra{i}.py").write_text("X = 1\n")
-    with pytest.raises(ScanTooLargeError):
-        _load_graph(tmp_path, internal_only=True)
+    for name in "bcd":
+        (pkg / f"{name}.py").write_text("x = 1\n")
+    if caller != "watcher":
+        # A changed limit must reach this same manager, even when the call refuses.
+        config.write_text("max_modules: 3\n")
+        with pytest.raises(ScanTooLargeError) as caught:
+            _cold_fallback_callers()[caller](root)
+        error = caught.value
+        assert (error.count, error.root, error.limit) == (5, root.resolve(), 3)
+        assert (parse.call_count, manager.cached_file_count()) == (0, 2)
+
+    manager._debounced_fire()
+    assert (parse.call_count, manager.cached_file_count()) == (0, 2)
+    assert manager.last_synced_at == synced
+
+    for name in "cd":
+        (pkg / f"{name}.py").unlink()
+    manager._debounced_fire()
+    assert (parse.call_count, manager.cached_file_count()) == (1, 3)
+    assert set(_load_graph(root, internal_only=True)) == {"pkg", "pkg.a", "pkg.b"}
 
 
 def test_non_utf8_config_reaches_the_agent_with_its_reason(tmp_path: Path):

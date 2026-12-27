@@ -195,10 +195,9 @@ def _manager_for(path: Path, *, max_modules: int | None = None, **kwargs) -> Ind
         if manager is None:
             # Creation only: this walk exists to refuse a huge tree BEFORE the
             # recursive watcher is scheduled. A warm call must not walk again - it
-            # checks the limit inside its own sync instead (IndexManager._check_limit,
-            # #1252), which is the one discovery walk that call already makes.
+            # checks the limit during its own discovery, before syncing the cache.
             _refuse_oversized_tree(root, max_modules, kwargs)
-            manager = _start_manager(key, root, kwargs)
+            manager = _start_manager(key, root, {**kwargs, "max_modules": max_modules})
         else:
             # Restart a watcher whose observer thread died (for example after
             # the project directory was moved away and back).

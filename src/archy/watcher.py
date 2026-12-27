@@ -45,12 +45,12 @@ import networkx as nx
 from archy.graph import (
     DEFAULT_IGNORED_DIRS,
     Module,
+    ScanTooLargeError,
     assemble_from_inputs,
     assembly_inputs,
     discover_with_unreadable,
     is_ignored_path,
 )
-from archy.graph_models import ScanTooLargeError
 from archy.index import SyncStats, default_db_path, open_index, sync
 from archy.parse_models import ParseResult
 
@@ -109,10 +109,12 @@ class IndexManager:
         ignored_dirs: Iterable[str] = DEFAULT_IGNORED_DIRS,
         extra_roots: Iterable[str] = (),
         db_path: Path | None = None,
+        max_modules: int | None = None,
     ) -> None:
         self.root = root
         self._ignored_dirs = frozenset(ignored_dirs)
         self._extra_roots = tuple(extra_roots)
+        self._max_modules = max_modules
         self._conn = open_index(db_path or default_db_path(root), check_same_thread=False)
         self._lock = threading.Lock()
         self._assembled: _Assembled | None = None
@@ -121,26 +123,21 @@ class IndexManager:
         self._observer: _ObserverLike | None = None
 
     # --- graph building (tool-call thread) -------------------------------
-    def _sync_locked(self) -> tuple[list, dict, SyncStats, tuple[str, ...]]:
+    def _sync_locked(
+        self, max_modules: int | None
+    ) -> tuple[list, dict, SyncStats, tuple[str, ...]]:
         """Discover, sync, and return the unreadable directories discovery already found (#814)."""
+        # The watcher must use the latest tool call's limit even if this scan refuses.
+        self._max_modules = max_modules
         modules, unreadable = discover_with_unreadable(
-            self.root, ignored_dirs=self._ignored_dirs, extra_roots=self._extra_roots
+            self.root,
+            ignored_dirs=self._ignored_dirs,
+            extra_roots=self._extra_roots,
+            max_modules=max_modules,
         )
         results, stats = sync(self._conn, modules)
         self.last_synced_at = _now()
         return modules, results, stats, unreadable
-
-    def _check_limit(self, modules: list, max_modules: int | None) -> None:
-        """Refuse a tree that discovery just found to be over the scan-size guard.
-
-        The guard belongs here as well as at creation (#1252): a project that grows
-        past `max_modules` while the server is up has to refuse on the next tool
-        call, and this is the one discovery walk a warm call already makes.
-        """
-        if max_modules is None or max_modules <= 0:
-            return
-        if len(modules) > max_modules:
-            raise ScanTooLargeError(len(modules), self.root, max_modules)
 
     def build_graph(self, max_modules: int | None = None) -> nx.DiGraph:
         """The graph of the tree as it is now; the caller's own copy to change."""
@@ -155,8 +152,7 @@ class IndexManager:
         tree gets the same one, and a change to any input starts an empty one.
         """
         with self._lock:
-            modules, results, _, unreadable = self._sync_locked()
-            self._check_limit(modules, max_modules)
+            modules, results, _, unreadable = self._sync_locked(max_modules)
             parsed = [m for m in modules if m.qualname in results]
             inputs = assembly_inputs(self.root, parsed, unreadable_dirs=unreadable)
             key = (_parsed_digest(modules, results), inputs)
@@ -176,14 +172,16 @@ class IndexManager:
         `assemble_graph` rolls up into per-module aggregates and discards.
         """
         with self._lock:
-            modules, results, _, _ = self._sync_locked()
-            self._check_limit(modules, max_modules)
+            modules, results, _, _ = self._sync_locked(max_modules)
             return modules, results
 
-    def sync_now(self) -> SyncStats:
-        """Run a sync without assembling a graph (used by the debounce fire)."""
+    def sync_now(self) -> SyncStats | None:
+        """Sync without assembling a graph. Return None if the tree exceeds the module limit."""
         with self._lock:
-            _, _, stats, _ = self._sync_locked()
+            try:
+                _, _, stats, _ = self._sync_locked(self._max_modules)
+            except ScanTooLargeError:
+                return None
             return stats
 
     def cached_file_count(self) -> int:
